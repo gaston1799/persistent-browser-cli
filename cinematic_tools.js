@@ -1,7 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
-const { chromium } = require("playwright-core");
+const { connectBrowser, disconnectBrowser, keepTabActive } = require("./browser_connection");
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -15,18 +15,6 @@ function safeName(value) {
 function ffmpegAvailable() {
   const result = spawnSync("ffmpeg", ["-version"], { windowsHide: true, stdio: "ignore" });
   return result.status === 0;
-}
-
-async function disconnectBrowser(browser) {
-  if (!browser) return;
-  // This is a user-owned persistent Chrome instance. A normal browser.close()
-  // sends Browser.close and shuts it down, so use Playwright's connection-only
-  // close path just like the rest of PBC.
-  browser._shouldCloseConnectionOnClose = true;
-  browser._connection.once("close", () => {
-    setTimeout(() => browser._didClose(), 0);
-  });
-  await browser.close();
 }
 
 function quoteConcatPath(filePath) {
@@ -249,8 +237,9 @@ async function runCinematic(options) {
   fs.mkdirSync(framesDir, { recursive: true });
   const outputPath = path.resolve(options.outputPath || path.join(root, `${safeName(spec.name)}.mp4`));
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${options.port}`);
+  const browser = await connectBrowser(options.port);
   const page = await choosePage(browser, options.tab || spec.tab || "active");
+  await keepTabActive(page).catch(() => {});
   const viewport = spec.viewport || {};
   const cdp = await page.context().newCDPSession(page);
   const frames = [];

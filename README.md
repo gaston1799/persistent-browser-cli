@@ -331,11 +331,20 @@ a recognized blocker, take a fresh snapshot, and retry.
 
 `snapshot` is read-only with respect to the page DOM. Main-frame snapshots use
 a lightweight direct page-CDP evaluation and keep their ref metadata outside
-the page, avoiding reloads in detach-sensitive applications such as YouTube
-Studio. Main-frame clicks by snapshot ref use the same direct path. Explicit
+the page. Main-frame clicks by snapshot ref use the same direct path. Explicit
 iframe snapshots retain the Playwright path. Ref metadata is keyed by page URL
 as well as transient tab id so tab renumbering does not redirect a fresh ref to
 the wrong page.
+
+Commands that go through Playwright (`fill`, `type`, clicks by selector or text,
+`press`, `hover`, `--frame`) attach without Playwright's test defaults. Those force
+the light theme and focus on every open tab, which makes sites that reload on a
+theme change drop unsaved input when Chrome is in dark mode.
+
+A target with an attribute test is a CSS selector even if its value has spaces, for
+example `input[placeholder="Search across your channel"]`. Prefix other selectors
+that contain spaces with `css=`, and force the other readings with `text=`,
+`label=`, or `placeholder=`.
 
 Trace a tab command when debugging browser automation:
 

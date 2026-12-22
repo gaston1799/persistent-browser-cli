@@ -1,7 +1,7 @@
 ﻿const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { chromium } = require("playwright-core");
+const { connectBrowser, disconnectBrowser, keepTabActive } = require("./browser_connection");
 const { USER_DATA_DIR } = require("./config");
 
 const AGENT_CURSOR_STATE_FILE = path.join(os.tmpdir(), "pbc-agent-cursor-state.json");
@@ -120,7 +120,7 @@ async function connectPages(port, options = {}) {
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     let browser = null;
     try {
-      browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout });
+      browser = await connectBrowser(port, { timeout });
       const tabs = await withTimeout(enumeratePages(browser), timeout + 5000, "CDP page enumeration");
       return { browser, tabs };
     } catch (error) {
@@ -218,23 +218,6 @@ async function closeUnresponsiveTargets(port, tabs) {
     if (response && response.ok) acted.push({ ...tab, action: "close" });
   }
   return acted;
-}
-
-async function disconnectBrowser(browser) {
-  if (!browser) return;
-  // connectOverCDP exposes Chrome's persistent context. A normal browser.close()
-  // sends Browser.close to Chrome, which shuts down the user-owned browser and
-  // causes its tabs to reload when the supervisor brings it back. Use
-  // Playwright's connection-only close path so this CLI detaches without
-  // closing the attached Chrome instance.
-  browser._shouldCloseConnectionOnClose = true;
-  // Playwright's built-in connection-only close path normally gets this event
-  // from its remote-browser connector. connectOverCDP does not wire it, so
-  // mirror that connector's local disconnected notification before closing.
-  browser._connection.once("close", () => {
-    setTimeout(() => browser._didClose(), 0);
-  });
-  await browser.close();
 }
 
 async function withResolvedTab(port, token, fn) {
@@ -612,6 +595,18 @@ async function resolveFrame(page, frameNeedle) {
   return null;
 }
 
+const ATTRIBUTE_TEST = /\[\s*[\w:|-]+\s*[~|^$*]?=\s*(?:"[^"]*"|'[^']*'|[^\]\s"']+)\s*[is]?\s*\]/gi;
+const SIMPLE_SELECTOR = /^(?:[>+~]|(?=.)(?:[a-z][\w-]*|\*)?(?:[.#][\w-]+|::?[\w-]+(?:\([^)]*\))?)*)$/i;
+
+// input[placeholder="Search your channel"], [aria-label="Close"], my-form > input[name="a"].
+// An attribute test with a value is not something button or label text contains, so it
+// identifies a selector even when the quoted value has spaces.
+function isAttributeSelector(value) {
+  const rest = value.replace(ATTRIBUTE_TEST, "");
+  if (rest === value) return false;
+  return rest.trim().split(/\s+/).every((part) => !part || SIMPLE_SELECTOR.test(part));
+}
+
 function looksLikeSelector(target) {
   const value = String(target || "").trim();
   if (!value) return false;
@@ -620,6 +615,7 @@ function looksLikeSelector(target) {
   if (/^(text|label|placeholder)=/i.test(value)) return false;
   if (/^(css|xpath)=/i.test(value)) return true;
   if (/^\/\//.test(value)) return true;
+  if (isAttributeSelector(value)) return true;
   // A phrase containing whitespace is button/link text, not a selector. Without this
   // guard "Select A Subcategory" matched the tag list via "select\b" and was handed to
   // locator(), which then sat through Playwright's default timeouts before failing.
@@ -800,9 +796,16 @@ async function locatorInterception(locator) {
     if (right <= left || bottom <= top) return { status: "offscreen" };
     const x = left + (right - left) / 2;
     const y = top + (bottom - top) / 2;
-    const hit = document.elementFromPoint(x, y);
+    // elementFromPoint stops at a shadow host, so look inside it for the real hit.
+    // Any level counts: the target may be the host itself or something inside it.
+    let hit = document.elementFromPoint(x, y);
+    let onTarget = node.contains(hit);
+    for (let inner; (inner = hit?.shadowRoot?.elementFromPoint(x, y)) && inner !== hit; ) {
+      hit = inner;
+      onTarget = onTarget || node.contains(hit);
+    }
     const associatedLabel = hit?.closest?.("label");
-    if (hit && (hit === node || node.contains(hit) || associatedLabel?.control === node)) return { status: "clear", x, y };
+    if (hit && (onTarget || associatedLabel?.control === node)) return { status: "clear", x, y };
     const dialog = hit?.closest?.('dialog, [role="dialog"], [aria-modal="true"]');
     const summarize = (element) => element ? {
       tag: element.tagName.toLowerCase(),
@@ -1327,6 +1330,7 @@ function curvedMousePath(startX, startY, endX, endY) {
 
 async function moveAgentCursorToLocator(page, locator, port) {
   await page.bringToFront().catch(() => {});
+  await keepTabActive(page).catch(() => {});
   const cursorTimeout = actionTimeoutMs();
   const scroll = await locator.evaluate((node) => {
     const rect = node.getBoundingClientRect();
@@ -1824,6 +1828,7 @@ async function holdTab(port, token, target, options = {}) {
     const page = tab.page;
     const x = Math.round(box.x + box.width / 2);
     const y = Math.round(box.y + box.height / 2);
+    await keepTabActive(page).catch(() => {});
     await page.mouse.move(x, y);
     await page.mouse.down();
 
@@ -1886,6 +1891,7 @@ async function testHoldTab(port, token, target, options = {}) {
     const page = tab.page;
     const x = Math.round(box.x + box.width / 2);
     const y = Math.round(box.y + box.height / 2);
+    await keepTabActive(page).catch(() => {});
     await page.mouse.move(x, y);
     await page.mouse.down();
 
@@ -2392,6 +2398,7 @@ async function downloadTab(port, token, target, outputPath, options = {}) {
     tab.page.on("download", onDownload);
     let saved = null;
     try {
+      await keepTabActive(tab.page).catch(() => {});
       await clickLocatorFastFail(locator, { timeoutMs });
       if (downloads.length) {
         const download = downloads[0];
@@ -2855,6 +2862,7 @@ async function pressKey(port, token, key, options = {}) {
     if (!frame) throw new Error(`Could not find a frame matching "${options.frame}".`);
     const raw = String(key || "").trim();
     if (!raw) throw new Error("Key is required.");
+    await keepTabActive(tab.page).catch(() => {});
     await tab.page.keyboard.press(raw);
     return { pressed: raw, url: tab.page.url() };
   });
@@ -2950,6 +2958,8 @@ module.exports = {
   testHoldTab,
   inspectFields,
   isInternalTab,
+  isAttributeSelector,
+  looksLikeSelector,
   listFrames,
   listTabs,
   pruneDuplicateTabs,

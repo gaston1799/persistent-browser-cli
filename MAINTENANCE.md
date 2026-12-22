@@ -133,6 +133,7 @@ Use this before pushing user-facing features:
 
 - `node --check cli.js`
 - `node --check tab_tools.js`
+- `npm test` (private headless Chrome; does not touch the persistent browser)
 - `pbc --help`
 - `node cli.js doctor`
 - `npm run build:exe`
