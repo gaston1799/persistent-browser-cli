@@ -77,6 +77,28 @@ try {
   seaApi = require("node:sea");
 } catch {}
 
+// Ends the current command. process.exit() here would tear Node down while the CDP
+// WebSocket is still closing, which on Windows aborts with "Assertion failed:
+// !(handle->flags & UV_HANDLE_CLOSING)" and replaces the exit code of a command that
+// worked. Unwind to main() instead and let Node exit once its sockets are closed.
+class CliExit extends Error {
+  constructor(code) {
+    super(`exit ${code}`);
+    this.code = code;
+  }
+}
+
+function exit(code = 0) {
+  throw new CliExit(code);
+}
+
+function finish(code) {
+  process.exitCode = code;
+  // Fallback only: unref'd, so it never delays an exit, but a leaked handle cannot
+  // keep a finished command alive.
+  setTimeout(() => process.exit(code), 3000).unref();
+}
+
 function usage(exitCode = 0) {
   const txt = `
 persistent-browser-cli
@@ -163,7 +185,7 @@ Defaults:
   backupRoot:  ${BACKUP_ROOT}
 `.trim();
   console.log(txt);
-  process.exit(exitCode);
+  exit(exitCode);
 }
 
 function stripOuterQuotes(value) {
@@ -999,9 +1021,10 @@ async function main() {
         });
         if (reused) {
           console.log(`[pbc] ${reused.mode === "exact" ? "Focused existing tab" : "Reused tab"} [${reused.id}] ${reused.url}`);
-          process.exit(0);
+          exit(0);
         }
       } catch (error) {
+        if (error instanceof CliExit) throw error;
         // CDP answered the version probe but the browser target is unusable
         // (wedged renderer, stale debug endpoint, crashed browser process).
         // Fall through to a fresh launch instead of crashing, and let
@@ -1023,17 +1046,17 @@ async function main() {
       "-UserDataDir",
       USER_DATA_DIR,
     ]);
-    if (launchStatus !== 0) process.exit(launchStatus);
+    if (launchStatus !== 0) exit(launchStatus);
 
     const openTimeoutMs = Number(process.env.PBC_OPEN_TIMEOUT_MS || 120000);
     const ready = await waitForOpenReady(port, url, openTimeoutMs);
     if (!ready.ok) {
       console.error(`[pbc] ${describeOpenFailure(ready, port, openTimeoutMs)}`);
-      process.exit(2);
+      exit(2);
     }
 
     console.log(`CDP: UP (http://127.0.0.1:${port})`);
-    process.exit(0);
+    exit(0);
   }
 
   if (cmd === "profile") {
@@ -1041,7 +1064,7 @@ async function main() {
     const name = argv[3];
     if (sub !== "clone" || !hasFlag("--clean", argv) || !name || name.startsWith("-")) {
       console.log("Usage: pbc profile clone --clean <name> [--open <url>] [--port 9224]");
-      process.exit(1);
+      exit(1);
     }
     if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(name)) {
       throw new Error("Profile name may contain only letters, numbers, underscores, and hyphens.");
@@ -1052,16 +1075,16 @@ async function main() {
     const port = Number(readArg("--port", argv) || 9224);
     if (!url) {
       printJson({ profile: profileDir, clean: true, port, next: `pbc profile clone --clean ${name} --open https://example.com --port ${port}` });
-      process.exit(0);
+      exit(0);
     }
     if (await isCdpUp(port)) throw new Error(`CDP port ${port} is already in use; choose a different --port.`);
     const launchStatus = runPwsh("open_persistent_chrome.ps1", ["-Url", url, "-RemoteDebuggingPort", String(port), "-ChromeExe", CHROME_EXE, "-UserDataDir", profileDir, "-ChromeFlags", chromeFlags()]);
-    if (launchStatus !== 0) process.exit(launchStatus);
+    if (launchStatus !== 0) exit(launchStatus);
     const openTimeoutMs = Number(process.env.PBC_OPEN_TIMEOUT_MS || 120000);
     const ready = await waitForOpenReady(port, url, openTimeoutMs);
     if (!ready.ok) throw new Error(describeOpenFailure(ready, port, openTimeoutMs));
     printJson({ profile: profileDir, clean: true, port, url, cdp: `http://127.0.0.1:${port}` });
-    process.exit(0);
+    exit(0);
   }
 
   if (cmd === "cdp") {
@@ -1069,10 +1092,10 @@ async function main() {
     const up = await isCdpUp(port);
     if (up) {
       console.log(`CDP: UP (http://127.0.0.1:${port})`);
-      process.exit(0);
+      exit(0);
     }
     console.log(`CDP: DOWN (http://127.0.0.1:${port})`);
-    process.exit(2);
+    exit(2);
   }
 
   if (cmd === "doctor") {
@@ -1157,7 +1180,7 @@ async function main() {
     console.log("persistent-browser-cli doctor");
     console.log(`Defaults: port=${port} | session=${DEFAULT_PWCLI_SESSION}`);
     for (const line of lines) console.log(line);
-    process.exit(hardFailures ? 1 : 0);
+    exit(hardFailures ? 1 : 0);
   }
 
   if (cmd === "saveandclose" || cmd === "sac") {
@@ -1192,7 +1215,7 @@ async function main() {
 
   if (cmd === "backup") {
     const kill = hasFlag("--kill", argv);
-    process.exit(runPwsh("backup_profile.ps1", [
+    exit(runPwsh("backup_profile.ps1", [
       "-SourceDir",
       USER_DATA_DIR,
       "-BackupRoot",
@@ -1204,7 +1227,7 @@ async function main() {
   if (cmd === "install") {
     if (argv.includes("-h") || argv.includes("--help")) {
       console.log("Usage: pbc install [--repo-url <url>] [--install-root <path>] [--link-global] [--clone-stable-chrome-profile]");
-      process.exit(0);
+      exit(0);
     }
     const repoUrl = readOption("--repo-url", argv, "https://github.com/gaston1799/persistent-browser-cli.git");
     const installRoot = readOption("--install-root", argv, path.join(os.homedir(), "AppData", "Local", "persistent-browser-cli"));
@@ -1216,13 +1239,13 @@ async function main() {
     ];
     if (hasFlag("--link-global", argv)) args.push("-LinkGlobal");
     if (hasFlag("--clone-stable-chrome-profile", argv)) args.push("-CloneStableChromeProfile");
-    process.exit(runPwsh("install.ps1", args));
+    exit(runPwsh("install.ps1", args));
   }
 
   if (cmd === "update") {
     const checkOnly = hasFlag("--check-only", argv);
     const status = await updateSelf(checkOnly);
-    process.exit(status);
+    exit(status);
   }
 
   if (cmd === "trace") {
@@ -1232,26 +1255,26 @@ async function main() {
     if (sub === "list") {
       if (!traces.length) {
         console.log("[pbc] No traces found.");
-        process.exit(0);
+        exit(0);
       }
       for (const trace of traces.slice(0, 20)) {
         console.log(`${trace.name} | ${trace.path}`);
       }
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "latest") {
       const latest = traces[0];
       if (!latest) {
         console.log("[pbc] No traces found.");
-        process.exit(1);
+        exit(1);
       }
       console.log(latest.path);
-      process.exit(0);
+      exit(0);
     }
 
     console.log("Usage: pbc trace list | latest");
-    process.exit(1);
+    exit(1);
   }
 
   if (cmd === "cinematic") {
@@ -1260,13 +1283,13 @@ async function main() {
       const result = { beta: true, ffmpeg: ffmpegAvailable(), cdpPort: Number(readArg("--port", argv) || DEFAULT_CDP_PORT) };
       if (hasFlag("--json", argv)) printJson(result);
       else console.log(`[pbc][BETA] Cinematic: FFmpeg ${result.ffmpeg ? "ready" : "not found"}; CDP port ${result.cdpPort}.`);
-      process.exit(result.ffmpeg ? 0 : 1);
+      exit(result.ffmpeg ? 0 : 1);
     }
     if (sub === "example") {
       const target = positionalArgs(argv.slice(2))[0] || "cinematic.example.json";
       const output = writeExample(target);
       console.log(`[pbc][BETA] Cinematic example saved: ${output}`);
-      process.exit(0);
+      exit(0);
     }
     if (sub === "run") {
       const scriptPath = positionalArgs(argv.slice(2))[0];
@@ -1274,7 +1297,7 @@ async function main() {
       const port = Number(readArg("--port", argv) || DEFAULT_CDP_PORT);
       if (!(await isCdpUp(port))) {
         console.log(`CDP: DOWN (http://127.0.0.1:${port})`);
-        process.exit(2);
+        exit(2);
       }
       if (!hasFlag("--json", argv)) console.log("[pbc][BETA] Cinematic capture may change the selected tab by executing the script's actions.");
       const result = await runCinematic({
@@ -1290,7 +1313,7 @@ async function main() {
         console.log(`[pbc] Manifest: ${result.manifestPath}`);
         console.log(`[pbc] Narration: ${result.narrationPath}`);
       }
-      process.exit(0);
+      exit(0);
     }
     if (sub === "stitch") {
       const args = positionalArgs(argv.slice(2));
@@ -1298,7 +1321,7 @@ async function main() {
       const result = stitchVoiceover(args[0], args[1], readArg("--output", argv));
       if (hasFlag("--json", argv)) printJson({ beta: true, ...result });
       else console.log(`[pbc][BETA] Voiceover video saved: ${result.outputPath}`);
-      process.exit(0);
+      exit(0);
     }
     throw new Error("Usage: pbc cinematic example|run|stitch|doctor (beta)");
   }
@@ -1313,7 +1336,7 @@ async function main() {
       console.log(`[pbc] BLOCK_DOMAINS = ${BLOCK_DOMAINS || "(unset)"}`);
       console.log(`[pbc] ${domains.length} domain(s) resolved${domains.length ? `: ${domains.join(", ")}` : ""}`);
       console.log(`[pbc] launch flag: ${buildBlockFlag(domains) || "(none)"}`);
-      process.exit(0);
+      exit(0);
     }
     let local = {};
     try { local = JSON.parse(fsMod.readFileSync(configPath, "utf8")); } catch {}
@@ -1321,7 +1344,7 @@ async function main() {
       delete local.BLOCK_DOMAINS;
       fsMod.writeFileSync(configPath, `${JSON.stringify(local, null, 2)}\n`, "utf8");
       console.log("[pbc] Ad/tracker blocking disabled. Relaunch Chrome (pbc sac, then pbc open) to apply.");
-      process.exit(0);
+      exit(0);
     }
     if (/^(ads|on|1|true|yes|default)$/i.test(action)) {
       local.BLOCK_DOMAINS = "ads";
@@ -1339,7 +1362,7 @@ async function main() {
     console.log(`[pbc] BLOCK_DOMAINS = ${local.BLOCK_DOMAINS} written to ${configPath}`);
     console.log(`[pbc] launch flag: ${buildBlockFlag() || "(none)"}`);
     console.log("[pbc] Relaunch Chrome to apply: pbc sac, then pbc open <url>");
-    process.exit(0);
+    exit(0);
   }
 
   if (cmd === "net") {
@@ -1348,18 +1371,18 @@ async function main() {
     const port = Number(readArg("--port", argv) || DEFAULT_CDP_PORT);
     if (sub !== "watch" || !token || token.startsWith("-")) {
       console.log("Usage: pbc net watch <id|match|active> [--install|--log|--clear] [--json] [--port 9222]");
-      process.exit(1);
+      exit(1);
     }
     if (!(await isCdpUp(port))) {
       console.log(`CDP: DOWN (http://127.0.0.1:${port})`);
-      process.exit(2);
+      exit(2);
     }
     const actions = ["--install", "--clear"].filter((flag) => hasFlag(flag, argv));
     if (actions.length > 1) throw new Error("Use only one of --install, --log, or --clear.");
     const result = await watchNetwork(port, token, actions[0] === "--install" ? "install" : actions[0] === "--clear" ? "clear" : "log");
     if (hasFlag("--json", argv)) printJson(result);
     else console.log(JSON.stringify(result, null, 2));
-    process.exit(0);
+    exit(0);
   }
 
   if (cmd === "tab") {
@@ -1367,7 +1390,7 @@ async function main() {
     const port = Number(readArg("--port", argv) || DEFAULT_CDP_PORT);
     if (!(await isCdpUp(port))) {
       console.log(`CDP: DOWN (http://127.0.0.1:${port})`);
-      process.exit(2);
+      exit(2);
     }
 
     if (sub === "list") {
@@ -1378,10 +1401,10 @@ async function main() {
         // holding the profile with no page targets. Hint on stderr only, so
         // stdout stays parseable for scripts.
         console.error("[pbc] Note: CDP is up but exposes no page targets. Run `pbc open <url>` to create one, or `pbc sac` to reset the browser.");
-        process.exit(0);
+        exit(0);
       }
       for (const tabInfo of tabs) console.log(tabInfo.label);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "targets") {
@@ -1389,7 +1412,7 @@ async function main() {
       for (const target of targets) {
         console.log(`${target.type.padEnd(10)} ${target.url || "(no url)"}${target.webSocket ? "" : " (no ws)"}`);
       }
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "heal") {
@@ -1397,14 +1420,14 @@ async function main() {
       const closedOk = result.closed.filter((c) => c.closed);
       if (result.reconnect) {
         console.log(`[pbc] Reconnected after killing ${closedOk.length} oversized renderer(s) (threshold ${readArg("--threshold-gb", argv) || 2}GB).`);
-        process.exit(0);
+        exit(0);
       }
       if (!closedOk.length) {
         console.log("[pbc] No stalled tabs to heal.");
-        process.exit(0);
+        exit(0);
       }
       for (const c of closedOk) console.log(`[pbc] Closed stalled tab ${c.id} ${c.url.slice(0, 90)}`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "classify") {
@@ -1413,7 +1436,7 @@ async function main() {
       const result = await classifyTab(port, token);
       if (hasFlag("--json", argv)) printJson(result);
       else console.log(`${result.verdict.toUpperCase()}: ${result.reasons.join("; ") || "No known risk signatures."}\n${result.suggestedAction}`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "state") {
@@ -1423,7 +1446,7 @@ async function main() {
       const result = await stateTab(port, token, { keys });
       if (hasFlag("--json", argv)) printJson(result);
       else console.log(JSON.stringify(result, null, 2));
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "unhide") {
@@ -1432,7 +1455,7 @@ async function main() {
       const result = await unhideTab(port, token);
       if (hasFlag("--json", argv)) printJson(result);
       else console.log(JSON.stringify(result, null, 2));
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "grep-js") {
@@ -1442,7 +1465,7 @@ async function main() {
       const result = await grepJsTab(port, token, pattern, { chunks: hasFlag("--chunks", argv) });
       if (hasFlag("--json", argv)) printJson(result);
       else console.log(JSON.stringify(result, null, 2));
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "wait-until") {
@@ -1454,7 +1477,7 @@ async function main() {
       const result = await waitUntilTab(port, token, target, { enabled: hasFlag("--enabled", argv), timeout: readArg("--timeout", argv), frame: readArg("--frame", argv), regex });
       if (hasFlag("--json", argv)) printJson(result);
       else console.log(`[pbc] Ready: ${JSON.stringify(regex ? `/${regex}/` : target)}`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "cert") {
@@ -1463,7 +1486,7 @@ async function main() {
       const result = await certificateTab(port, token);
       if (hasFlag("--json", argv)) printJson(result);
       else console.log(JSON.stringify(result, null, 2));
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "headers") {
@@ -1472,18 +1495,18 @@ async function main() {
       const result = await headersTab(port, token);
       if (hasFlag("--json", argv)) printJson(result);
       else console.log(JSON.stringify(result, null, 2));
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "activate") {
       const token = argv[2];
       if (!token || token.startsWith("-")) {
         console.log("Usage: pbc tab activate <id|match> [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await activateTab(port, token);
       console.log(`[pbc] Focused tab [${result.id}] ${result.url}`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "goto") {
@@ -1491,7 +1514,7 @@ async function main() {
       const url = stripOuterQuotes(argv[3]);
       if (!token || token.startsWith("-") || !url || url.startsWith("-")) {
         console.log("Usage: pbc tab goto <id|match|active> <url> [--trace] [--trace-dir <path>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await runWithTrace({
         enabled: hasFlag("--trace", argv),
@@ -1502,14 +1525,14 @@ async function main() {
         argv,
       }, () => gotoTab(port, token, url));
       console.log(`[pbc] Reused tab [${result.id}] ${result.url}`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "close") {
       const token = argv[2];
       if (!token || token.startsWith("-")) {
         console.log("Usage: pbc tab close <id|match> [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await closeTab(port, token);
       console.log(`[pbc] Closed tab [${result.id}] ${result.url}`);
@@ -1518,14 +1541,14 @@ async function main() {
           `[pbc] Note: ${result.shifted.length} open tab(s) had ids after [${result.id}] and will be renumbered (e.g. [${result.shifted[0].id}] gets a lower id). Run 'pbc tab list' for the current ids.`
         );
       }
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "frames") {
       const token = argv[2];
       if (!token || token.startsWith("-")) {
         console.log("Usage: pbc tab frames <id|match|active> [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const frames = await listFrames(port, token);
       for (const frame of frames) {
@@ -1538,7 +1561,7 @@ async function main() {
           : "";
         console.log(`${frame.isMain ? "*" : " "} [${frame.index}] ${frame.name || "(no name)"} | ${frame.url}${element ? ` | ${element}` : ""}`);
       }
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "inspect") {
@@ -1546,7 +1569,7 @@ async function main() {
       const frame = readArg("--frame", argv);
       if (!token || token.startsWith("-")) {
         console.log("Usage: pbc tab inspect <id|match|active> [--frame <name-or-url>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const info = await inspectFields(port, token, { frame });
       console.log(`[pbc] Frame: ${info.frame.name || "(no name)"} | ${info.frame.url}`);
@@ -1565,7 +1588,7 @@ async function main() {
         ].filter(Boolean);
         console.log(parts.join(" | "));
       }
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "snapshot") {
@@ -1574,7 +1597,7 @@ async function main() {
       const frame = readArg("--frame", argv);
       if (!token || token.startsWith("-")) {
         console.log("Usage: pbc tab snapshot <id|match|active> [--frame <name-or-url>] [--json] [--trace] [--trace-dir <path>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const info = await runWithTrace({
         enabled: hasFlag("--trace", argv),
@@ -1586,7 +1609,7 @@ async function main() {
       }, () => snapshotTab(port, token, { frame }));
       if (hasFlag("--json", argv)) printJson(info);
       else renderSnapshot(info);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "text") {
@@ -1595,7 +1618,7 @@ async function main() {
       const frame = readArg("--frame", argv);
       if (!token || token.startsWith("-")) {
         console.log("Usage: pbc tab text <id|match|active> [--frame <name-or-url>] [--include-values] [--json] [--trace] [--trace-dir <path>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const info = await runWithTrace({
         enabled: hasFlag("--trace", argv),
@@ -1610,7 +1633,7 @@ async function main() {
         console.log(`[pbc] Frame: ${info.frame.name || "(no name)"} | ${info.frame.url}`);
         console.log(info.text);
       }
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "click" || sub === "rclick") {
@@ -1621,7 +1644,7 @@ async function main() {
       const frame = readArg("--frame", argv);
       if (!token || !target) {
         console.log(`Usage: pbc tab ${sub} <id|match|active> <ref|selector|text> [--frame <name-or-url>] [--trace] [--trace-dir <path>] [--port 9222]`);
-        process.exit(1);
+        exit(1);
       }
       const result = await runWithTrace({
         enabled: hasFlag("--trace", argv),
@@ -1632,7 +1655,7 @@ async function main() {
         argv,
       }, () => clickTab(port, token, target, { frame, button: rightClick ? "right" : "left" }));
       console.log(`[pbc] ${rightClick ? "Right-clicked" : "Clicked"} ${result.mode} ${JSON.stringify(result.clicked)}.`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "hold") {
@@ -1647,7 +1670,7 @@ async function main() {
       const timeoutMs = readArg("--timeout-ms", argv);
       if (!token || !target) {
         console.log("Usage: pbc tab hold <id|match|active> <ref|selector|text> [--hold-ms N] [--until-gone [<selector>]] [--until-visible <selector>] [--until-text <text>] [--timeout-ms N] [--frame <name-or-url>] [--trace] [--trace-dir <path>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await runWithTrace({
         enabled: hasFlag("--trace", argv),
@@ -1658,7 +1681,7 @@ async function main() {
         argv,
       }, () => holdTab(port, token, target, { frame, holdMs, untilGone, untilVisible, untilText, timeoutMs }));
       console.log(`[pbc] Held ${result.mode} ${JSON.stringify(result.held)} for ${result.heldMs}ms (${result.condition}).`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "test-hold") {
@@ -1670,7 +1693,7 @@ async function main() {
       const timeoutMs = readArg("--timeout-ms", argv);
       if (!token || !target) {
         console.log("Usage: pbc tab test-hold <id|match|active> <ref|selector|text> [--hold-ms N] [--timeout-ms N] [--frame <name-or-url>] [--trace] [--trace-dir <path>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await runWithTrace({
         enabled: hasFlag("--trace", argv),
@@ -1686,7 +1709,7 @@ async function main() {
       } else {
         console.log("  (no DOM changes observed)");
       }
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "press") {
@@ -1696,7 +1719,7 @@ async function main() {
       const frame = readArg("--frame", argv);
       if (!token || !key) {
         console.log("Usage: pbc tab press <id|match|active> <key> [--frame <name-or-url>] [--trace] [--trace-dir <path>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await runWithTrace({
         enabled: hasFlag("--trace", argv),
@@ -1707,7 +1730,7 @@ async function main() {
         argv,
       }, () => pressKey(port, token, key, { frame }));
       console.log(`[pbc] Pressed ${JSON.stringify(result.pressed)} on ${result.url}`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "fill") {
@@ -1718,7 +1741,7 @@ async function main() {
       const frame = readArg("--frame", argv);
       if (!token || !target || value.length === 0) {
         console.log("Usage: pbc tab fill <id|match|active> <ref|selector|label> <value> [--frame <name-or-url>] [--trace] [--trace-dir <path>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await runWithTrace({
         enabled: hasFlag("--trace", argv),
@@ -1729,7 +1752,7 @@ async function main() {
         argv,
       }, () => fillTab(port, token, target, value, { frame }));
       console.log(`[pbc] Filled ${result.mode} ${JSON.stringify(result.filled)} using ${result.method}.`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "type") {
@@ -1740,7 +1763,7 @@ async function main() {
       const frame = readArg("--frame", argv);
       if (!token || !target || value.length === 0) {
         console.log("Usage: pbc tab type <id|match|active> <ref|selector|label> <text> [--delay-ms N] [--clear] [--frame <name-or-url>] [--trace] [--trace-dir <path>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await runWithTrace({
         enabled: hasFlag("--trace", argv),
@@ -1755,7 +1778,7 @@ async function main() {
         clear: hasFlag("--clear", argv),
       }));
       console.log(`[pbc] Typed ${result.mode} ${JSON.stringify(result.typed)} using ${result.method} (delay=${result.delayMs}ms${result.clear ? ", cleared first" : ""}).`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "upload") {
@@ -1766,7 +1789,7 @@ async function main() {
       const frame = readArg("--frame", argv);
       if (!token || !target || filePaths.length === 0) {
         console.log("Usage: pbc tab upload <id|match|active> <ref|selector|text> <absolute-file-path...> [--frame <name-or-url>] [--trace] [--trace-dir <path>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await runWithTrace({
         enabled: hasFlag("--trace", argv),
@@ -1777,7 +1800,7 @@ async function main() {
         argv,
       }, () => uploadTab(port, token, target, filePaths, { frame }));
       console.log(`[pbc] Uploaded ${result.files.length} file(s) to ${result.mode} ${JSON.stringify(result.uploaded)} on ${result.url}`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "download") {
@@ -1788,7 +1811,7 @@ async function main() {
       const frame = readArg("--frame", argv);
       if (!token || !target) {
         console.log("Usage: pbc tab download <id|match|active> <url|ref|selector|text> [output-path] [--frame <name-or-url>] [--trace] [--trace-dir <path>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await runWithTrace({
         enabled: hasFlag("--trace", argv),
@@ -1799,7 +1822,7 @@ async function main() {
         argv,
       }, () => downloadTab(port, token, target, outputPath, { frame }));
       console.log(`[pbc] Downloaded ${result.mode} via ${result.method}: ${result.path} (${result.bytes} bytes)`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "pdf") {
@@ -1808,7 +1831,7 @@ async function main() {
       const outputPath = path.resolve(args[1] || defaultPdfPath());
       if (!token || token.startsWith("-")) {
         console.log("Usage: pbc tab pdf <id|match|active> [path] [--landscape] [--scale <n>] [--paper-width <n>] [--paper-height <n>] [--pages <ranges>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       fs.mkdirSync(path.dirname(outputPath), { recursive: true });
       const result = await pdfTab(port, token, outputPath, {
@@ -1819,7 +1842,7 @@ async function main() {
         pages: readArg("--pages", argv),
       });
       console.log(`[pbc] PDF saved: ${result.path}`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "screenshot") {
@@ -1828,7 +1851,7 @@ async function main() {
       const outputPath = path.resolve(args[1] || defaultScreenshotPath());
       if (!token || token.startsWith("-")) {
         console.log("Usage: pbc tab screenshot <id|match|active> [path] [--full-page] [--trace] [--trace-dir <path>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       fs.mkdirSync(path.dirname(outputPath), { recursive: true });
       const result = await runWithTrace({
@@ -1840,7 +1863,7 @@ async function main() {
         argv,
       }, () => screenshotTab(port, token, outputPath, { fullPage: hasFlag("--full-page", argv) }));
       console.log(`[pbc] Screenshot saved: ${result.path}`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "eval") {
@@ -1853,7 +1876,7 @@ async function main() {
       const frame = readArg("--frame", argv);
       if (!token || !source) {
         console.log("Usage: pbc tab eval <id|match|active> <javascript>|--file <javascript-file>|--base64 <base64-javascript> [--frame <name-or-url>] [--json] [--trace] [--trace-dir <path>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await runWithTrace({
         enabled: hasFlag("--trace", argv),
@@ -1866,14 +1889,14 @@ async function main() {
       if (hasFlag("--json", argv)) printJson(result);
       else if (typeof result.value === "string") console.log(result.value);
       else printJson(result.value);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "deflate") {
       const token = positionalArgs(argv.slice(2))[0];
       if (!token) {
         console.log("Usage: pbc tab deflate <id|match|active> [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await deflateTab(port, token);
       console.log(
@@ -1883,7 +1906,7 @@ async function main() {
       if (!result.forcedGc && !result.pressureNotification) {
         console.log("[pbc] The renderer did not accept either request - if it stays bloated, recycle the tab: pbc tab unstick <id> --reopen");
       }
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "drag" || sub === "click-drag") {
@@ -1893,7 +1916,7 @@ async function main() {
       const destinationRef = args[2]?.toLowerCase() === "to" ? args[3] : args[2];
       if (!token || !sourceRef || !destinationRef) {
         console.log("Usage: pbc tab drag <id|match|active> <from-ref> [to] <to-ref> [--trace] [--trace-dir <path>] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await runWithTrace({
         enabled: hasFlag("--trace", argv),
@@ -1903,7 +1926,7 @@ async function main() {
         argv,
       }, () => dragTab(port, token, sourceRef, destinationRef));
       console.log(`[pbc] Dragged ${result.source} to ${result.destination} (${result.mode}).`);
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "hover") {
@@ -1912,7 +1935,7 @@ async function main() {
       const target = args.slice(1).join(" ").trim();
       if (!token || !target) {
         console.log("Usage: pbc tab hover <id|match|active> <ref|selector|text> [--highlight-ms N] [--no-highlight] [--frame <name-or-url>] [--json] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await hoverTab(port, token, target, {
         frame: readArg("--frame", argv),
@@ -1924,23 +1947,23 @@ async function main() {
         console.log(`[pbc] Moved cursor onto ${result.mode} target: ${result.element}`);
         console.log(`[pbc] Nothing was clicked. Screenshot now to verify, then click by ref/selector when sure.`);
       }
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "unstick") {
       const token = positionalArgs(argv.slice(2))[0];
       if (!token) {
         console.log("Usage: pbc tab unstick <id|match|active> [--reopen] [--port 9222]");
-        process.exit(1);
+        exit(1);
       }
       const result = await unstickTab(port, token, { reopen: hasFlag("--reopen", argv) });
       if (!result.matched) {
         console.log(`[pbc] No page target matched "${token}".`);
-        process.exit(1);
+        exit(1);
       }
       if (!result.closed) {
         console.log(`[pbc] Could not close ${result.url || result.id} through the browser-level endpoint.`);
-        process.exit(1);
+        exit(1);
       }
       console.log(
         `[pbc] Closed stuck tab ${result.url || result.id}` +
@@ -1951,7 +1974,7 @@ async function main() {
         if (result.reopen.ok) console.log(`[pbc] Reopened ${result.reopen.url}`);
         else console.log(`[pbc] Reopen failed: ${result.reopen.error}`);
       }
-      process.exit(0);
+      exit(0);
     }
 
     if (sub === "prune") {
@@ -1959,10 +1982,10 @@ async function main() {
       const closed = await pruneDuplicateTabs(port, keep);
       if (!closed.length) {
         console.log("[pbc] No exact-duplicate tabs found.");
-        process.exit(0);
+        exit(0);
       }
       for (const tabInfo of closed) console.log(`[pbc] Closed duplicate [${tabInfo.id}] ${tabInfo.url}`);
-      process.exit(0);
+      exit(0);
     }
 
     usage(1);
@@ -1972,7 +1995,7 @@ async function main() {
     const args = argv.slice(1);
     if (args.length === 0) {
       console.log("Pass Playwright CLI args, e.g.: pbc pw open https://example.com");
-      process.exit(1);
+      exit(1);
     }
     const status = runPlaywrightCli(args);
     const maybeRef = args.find((a) => /^e\d+$/i.test(String(a)));
@@ -1982,7 +2005,7 @@ async function main() {
       console.log(`[pbc] Command failed on ref ${maybeRef}. Taking a fresh snapshot so you can retry with new refs...`);
       runPlaywrightCli(["snapshot"]);
     }
-    process.exit(status);
+    exit(status);
   }
 
   usage(1);
@@ -1990,9 +2013,10 @@ async function main() {
 
 main()
   .then((code) => {
-    if (typeof code === "number") process.exitCode = code;
+    finish(typeof code === "number" ? code : 0);
   })
   .catch((error) => {
-  console.error(error);
-  process.exit(1);
+    if (error instanceof CliExit) return finish(error.code);
+    console.error(error);
+    finish(1);
   });

@@ -1,5 +1,5 @@
 const tls = require("node:tls");
-const { evalTab, resolveFrame, withResolvedTab } = require("./tab_tools");
+const { evalTab, isAttributeSelector, resolveFrame, withResolvedTab } = require("./tab_tools");
 
 const RISK_PATTERNS = [
   { pattern: /s3\.us-east-2\.amazonaws\.com\/saoletto\/.*\.html/i, reason: "Known JavaScript-stub download path" },
@@ -10,7 +10,7 @@ const RISK_PATTERNS = [
 ];
 
 function looksLikeSelector(value) {
-  return /^[.#\[]/.test(value) || /^(input|textarea|select|button|a|label|form|div|span)\b/i.test(value) || /^\/\//.test(value);
+  return /^[.#\[]/.test(value) || /^(input|textarea|select|button|a|label|form|div|span)\b/i.test(value) || /^\/\//.test(value) || isAttributeSelector(value);
 }
 
 function redactHeaders(headers) {

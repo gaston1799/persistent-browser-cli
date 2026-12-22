@@ -11,6 +11,7 @@
     },
     "scripts": {
         "help": "node cli.js --help",
+        "test": "node --test test/tab-commands.test.js",
         "build:exe": "node scripts/build-exe.js"
     },
     "keywords": [
